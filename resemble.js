@@ -141,7 +141,6 @@ var isNode = function () {
         var largeImageThreshold = 1200;
         var useCrossOrigin = true;
         var data = {};
-        var images = [];
         var updateCallbackArray = [];
 
         var tolerance = {
@@ -283,28 +282,25 @@ var isNode = function () {
             triggerDataUpdate();
         }
 
-        function onLoadImage(hiddenImage, callback) {
-            // don't assign to hiddenImage, see https://github.com/Huddle/Resemble.js/pull/87/commits/300d43352a2845aad289b254bfbdc7cd6a37e2d7
-            var width = hiddenImage.width;
-            var height = hiddenImage.height;
-
-            if (scaleToSameSize && images.length === 1) {
-                width = images[0].width;
-                height = images[0].height;
-            }
-
-            var hiddenCanvas = createCanvas(width, height);
-            var imageData;
-
-            hiddenCanvas.getContext("2d").drawImage(hiddenImage, 0, 0, width, height);
-            imageData = hiddenCanvas.getContext("2d").getImageData(0, 0, width, height);
-
-            images.push(imageData);
-
-            callback(imageData, width, height);
+        function isImageData(image) {
+            return typeof image.data !== "undefined" && typeof image.width === "number" && typeof image.height === "number";
         }
 
-        function loadImageData(fileDataForImage, callback) {
+        function getImageData(hiddenImage, size) {
+            if (isImageData(hiddenImage)) {
+                return hiddenImage;
+            }
+
+            var width = size ? size.width : hiddenImage.width;
+            var height = size ? size.height : hiddenImage.height;
+            var hiddenCanvas = createCanvas(width, height);
+            var context = hiddenCanvas.getContext("2d");
+
+            context.drawImage(hiddenImage, 0, 0, width, height);
+            return context.getImageData(0, 0, width, height);
+        }
+
+        function loadImage(fileDataForImage, callback) {
             var fileReader;
             var hiddenImage = new Img();
 
@@ -320,14 +316,13 @@ var isNode = function () {
                 hiddenImage.onload = null;
                 hiddenImage.onerror = null; // fixes pollution between calls
                 const error = event ? event + "" : "Unknown error";
-                images.push({ error: `Failed to load image '${fileDataForImage}'. ${error}` });
-                callback();
+                callback({ error: `Failed to load image '${fileDataForImage}'. ${error}` });
             };
 
             hiddenImage.onload = function () {
                 hiddenImage.onload = null; // fixes pollution between calls
                 hiddenImage.onerror = null;
-                onLoadImage(hiddenImage, callback);
+                callback(hiddenImage);
             };
 
             if (typeof fileDataForImage === "string") {
@@ -335,14 +330,8 @@ var isNode = function () {
                 if (!isNode() && hiddenImage.complete && hiddenImage.naturalWidth > 0) {
                     hiddenImage.onload();
                 }
-            } else if (
-                typeof fileDataForImage.data !== "undefined" &&
-                typeof fileDataForImage.width === "number" &&
-                typeof fileDataForImage.height === "number"
-            ) {
-                images.push(fileDataForImage);
-
-                callback(fileDataForImage, fileDataForImage.width, fileDataForImage.height);
+            } else if (isImageData(fileDataForImage)) {
+                callback(fileDataForImage);
             } else if (typeof Buffer !== "undefined" && fileDataForImage instanceof Buffer) {
                 // If we have Buffer, assume we're on Node+Canvas and its supported
                 // hiddenImage.src = fileDataForImage;
@@ -351,13 +340,12 @@ var isNode = function () {
                     .then(function (image) {
                         hiddenImage.onload = null; // fixes pollution between calls
                         hiddenImage.onerror = null;
-                        onLoadImage(image, callback);
+                        callback(image);
                     })
                     .catch(function (err) {
-                        images.push({
+                        callback({
                             error: err ? err + "" : "Image load error."
                         });
-                        callback();
                     });
             } else {
                 fileReader = new FileReader();
@@ -792,20 +780,26 @@ var isNode = function () {
         }
 
         function compare(one, two) {
+            var images = [];
+
             if (globalOutputSettings !== oldGlobalSettings) {
                 outputSettings(globalOutputSettings);
             }
 
-            function onceWeHaveBoth() {
+            function onceWeHaveBoth(index, image) {
                 var width;
                 var height;
-                if (images.length === 2) {
+                images[index] = image;
+                if (images[0] && images[1]) {
                     if (images[0].error || images[1].error) {
                         data = {};
                         data.error = images[0].error ? images[0].error : images[1].error;
                         triggerDataUpdate();
                         return;
                     }
+                    // Either image can finish first, but the first input determines the scale.
+                    images[0] = getImageData(images[0]);
+                    images[1] = getImageData(images[1], scaleToSameSize && images[0]);
                     width = images[0].width > images[1].width ? images[0].width : images[1].width;
                     height = images[0].height > images[1].height ? images[0].height : images[1].height;
 
@@ -826,9 +820,8 @@ var isNode = function () {
                 }
             }
 
-            images = [];
-            loadImageData(one, onceWeHaveBoth);
-            loadImageData(two, onceWeHaveBoth);
+            loadImage(one, onceWeHaveBoth.bind(null, 0));
+            loadImage(two, onceWeHaveBoth.bind(null, 1));
         }
 
         function getCompareApi(param) {
@@ -979,8 +972,14 @@ var isNode = function () {
         var rootSelf = {
             onComplete: function (callback) {
                 updateCallbackArray.push(callback);
-                loadImageData(fileData, function (imageData, width, height) {
-                    parseImage(imageData.data, width, height);
+                loadImage(fileData, function (image) {
+                    if (image.error) {
+                        data = image;
+                        triggerDataUpdate();
+                        return;
+                    }
+                    var imageData = getImageData(image);
+                    parseImage(imageData.data, imageData.width, imageData.height);
                 });
             },
             compareTo: function (secondFileData) {
